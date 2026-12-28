@@ -9,6 +9,7 @@ reviewed installation at a time through its manager.
 ```sh
 gem install ruby-prune
 ruby-prune scan ~/code ~/work
+ruby-prune scan ~/code --verbose
 ruby-prune scan ~/code --json
 ```
 
@@ -21,8 +22,16 @@ RVM discovery covers MRI installations with names like `ruby-3.2.1`.
 
 Scanning defaults to the current directory. Supply all project roots you care
 about. The scan also checks version files directly in your home directory.
-A protected row lists the reasons. A review row means no protection was found
-within the scan scope. Unknown means no launch was recorded.
+Use `--verbose` to see protection reasons and exact last seen dates.
+
+| Status | Meaning |
+| --- | --- |
+| Protected | A project, process or safety check blocks removal. |
+| No usage history | No launch was recorded. Removal is blocked by default. |
+| Recently used | A launch was recorded within the last 90 days. |
+| Eligible for removal | The last recorded launch is old enough and no protection was found. Confirmation is still required. |
+
+Use `--older-than 180d` to change the threshold for either scan or clean.
 
 The scanner reads .ruby-version, .tool-versions, common mise TOML files, Gemfile,
 Gemfile.lock and .rvmrc as text. Matching a version protects it across managers.

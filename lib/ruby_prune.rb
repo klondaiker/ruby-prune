@@ -50,10 +50,14 @@ module RubyPrune
     rows
   end
 
+  def recent?(row, days)
+    Time.iso8601(row[:last_seen]) > Time.now - days * 86_400
+  end
+
   def check(row, days, unknown)
     raise "Protected: #{row[:reasons].join(', ')}" unless row[:reasons].empty?
     if row[:last_seen]
-      raise "Recently seen" if Time.iso8601(row[:last_seen]) > Time.now - days * 86_400
+      raise "Recently seen" if recent?(row, days)
     elsif !unknown
       raise "Unknown history. Review manually before using --include-unknown"
     end
@@ -80,10 +84,35 @@ module RubyPrune
     puts "Removed #{row[:id]}"
   end
 
+  def report(rows, days:, verbose: false)
+    width = [12, *rows.map { |row| row[:id].size }].max
+    format = "%-#{width}s  %9s  %s"
+    puts format % ["Installation", "Size", "Status"]
+    rows.each do |row|
+      status = if row[:reasons].any?
+                 "Protected"
+               elsif !row[:last_seen]
+                 "No usage history"
+               elsif recent?(row, days)
+                 "Recently used"
+               else
+                 "Eligible for removal"
+               end
+      puts format % [row[:id], "#{row[:kib] / 1024} MiB", status]
+      next unless verbose
+
+      puts "  Last seen: #{row[:last_seen] || 'unknown'}"
+      row[:reasons].each { |reason| puts "  - #{reason}" }
+    end
+    puts "#{rows.size} installations"
+    puts "Use --verbose for protection reasons and last seen dates." unless verbose || rows.empty?
+  end
+
   def run(args)
     opts = { days: 90 }
     parser = OptionParser.new do |o|
-      o.banner = "Usage: ruby-prune scan [DIR ...] [--json]\n       ruby-prune clean MANAGER:VERSION DIR ... [options]\n       ruby-prune tracking"
+      o.banner = "Usage: ruby-prune scan [DIR ...] [--json | --verbose]\n       ruby-prune clean MANAGER:VERSION DIR ... [options]\n       ruby-prune tracking"
+      o.on("--verbose", "Show protection reasons and last seen dates") { opts[:verbose] = true }
       o.on("--json", "Scan as JSON") { opts[:json] = true }
       o.on("--dry-run", "Preview removal") { opts[:dry] = true }
       o.on("--older-than DAYS", /\A[1-9]\d*d?\z/, "Minimum days since last observation (default 90)") { |n| opts[:days] = n.to_i }
@@ -109,11 +138,7 @@ module RubyPrune
       puts JSON.pretty_generate(rows)
     else
       puts "Scanning #{roots.join(', ')}"
-      rows.each do |row|
-        status = row[:reasons].any? ? "protected: #{row[:reasons].join(', ')}" : "review"
-        puts "%-22s %6d MiB  seen %-20s  %s" % [row[:id], row[:kib] / 1024, row[:last_seen] || "unknown", status]
-      end
-      puts "#{rows.size} installations"
+      report(rows, days: opts[:days], verbose: opts[:verbose])
     end
     0
   rescue StandardError => e

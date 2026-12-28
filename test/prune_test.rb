@@ -20,6 +20,22 @@ class PruneTest < Minitest::Test
     FileUtils.remove_entry(@home)
   end
 
+  def test_compact_and_verbose_reports
+    row = @row.merge(id: "mise:3.2.1", kib: 2048)
+    rows = [row.merge(reasons: ["/project/.ruby-version"]), row,
+            row.merge(last_seen: Time.now.iso8601),
+            row.merge(last_seen: (Time.now - 91 * 86400).iso8601)]
+    compact, = capture_io { RubyPrune.report(rows, days: 90) }
+    assert_equal ["Protected", "No usage history", "Recently used", "Eligible for removal"],
+                 compact.lines.grep(/^mise/).map { |line| line.split("MiB").last.strip }
+    refute_includes compact, "/project/"
+    refute_includes compact, "unknown"
+    verbose, = capture_io { RubyPrune.report(rows, days: 180, verbose: true) }
+    assert_includes verbose, "/project/.ruby-version"
+    assert_includes verbose, "Last seen:"
+    refute_includes verbose, "Eligible for removal"
+  end
+
   def test_project_files
     {".ruby-version" => "ruby-3.2.1@foo", ".tool-versions" => "ruby 3.1.1 3.2.1",
      "mise.toml" => "ruby = '3.2'", "Gemfile" => "ruby '3.2.1'",
