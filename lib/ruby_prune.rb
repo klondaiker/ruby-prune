@@ -1,33 +1,23 @@
+require "time"
 require "json"
 require "open3"
 require "optparse"
 require "find"
-require "fileutils"
 require "shellwords"
-require "time"
 require_relative "ruby_prune/version"
 require_relative "ruby_prune/managers"
 require_relative "ruby_prune/projects"
+require_relative "ruby_prune/progress"
 
 module RubyPrune
   extend self
 
-  def state
-    File.expand_path("ruby-prune", ENV.fetch("XDG_STATE_HOME", File.expand_path("~/.local/state")))
-  end
-
-  def tracking
-    FileUtils.mkdir_p(state, mode: 0700)
-    hook = File.join(state, "tracker.rb")
-    raise "RUBYOPT needs a path without whitespace" if hook.match?(/\s/)
-    FileUtils.cp(File.join(__dir__, "ruby_prune/tracker.rb"), hook)
-    puts 'export RUBYOPT="-r' + hook.gsub(/["`$\\]/) { |c| "\\" + c } + '${RUBYOPT:+ $RUBYOPT}"'
-  end
-
-  def scan(roots, managers = Managers.new)
+  def scan(roots, managers = Managers.new, progress: nil)
     rows, errors = managers.entries
-    Projects.new(rows).scan(roots)
+    progress&.projects = 0
+    Projects.new(rows).scan(roots) { |count| progress&.projects = count }
     unless rows.empty?
+      progress&.message = "Checking running processes..."
       begin
         files = managers.capture("lsof", "-nP", "-a", "-u", Process.uid.to_s, "-d", "txt", "-Fn")
         raise "No process information" unless files.match?(/^n\//)
@@ -35,112 +25,124 @@ module RubyPrune
         errors << "Process check: #{e.message}"
         files = ""
       end
-      rows.each do |row|
+      rows.each_with_index do |row, index|
+        progress&.message = "Calculating disk usage... #{index + 1}/#{rows.size}"
         path = row[:path]
         row[:reasons] << "running process" if files.include?("n#{path}/")
         row[:reasons] << "incomplete scan" unless errors.empty?
         row[:reasons].uniq!
-        marker = File.join(state, "#{row[:key]}.seen")
-        row[:last_seen] = Time.at(Integer(File.read(marker))).utc.iso8601 if File.file?(marker)
+        row.delete(:command) unless row[:reasons].empty?
+        row[:last_gem] = last_gem(row)
         row[:kib] = Integer(managers.capture("du", "-sk", path).split.first)
       end
     end
-    errors.each { |msg| warn msg }
-    raise "Incomplete inventory" if rows.empty? && errors.any?
-    rows
+    [rows, errors]
   end
 
-  def recent?(row, days)
-    Time.iso8601(row[:last_seen]) > Time.now - days * 86_400
-  end
-
-  def check(row, days, unknown)
-    raise "Protected: #{row[:reasons].join(', ')}" unless row[:reasons].empty?
-    if row[:last_seen]
-      raise "Recently seen" if recent?(row, days)
-    elsif !unknown
-      raise "Unknown history. Review manually before using --include-unknown"
+  def last_gem(row)
+    dirs = Dir.glob("lib/ruby/gems/*", base: row[:path]).map { |dir| File.join(row[:path], dir) }
+    if row[:id].start_with?("rvm:")
+      base = File.join(File.expand_path(ENV.fetch("rvm_path", "~/.rvm")), "gems")
+      ruby = row[:id].delete_prefix("rvm:")
+      Dir.glob("*", base: base).each do |dir|
+        dirs << File.join(base, dir) if dir == ruby || dir.start_with?("#{ruby}@")
+      end
     end
+
+    latest = nil
+    dirs.each do |dir|
+      Dir.glob("specifications/*.gemspec", base: dir) do |file|
+        stat = File.stat(File.join(dir, file))
+        next unless stat.file? && (!latest || stat.mtime > latest[:mtime])
+
+        latest = { name: File.basename(file, ".gemspec"), mtime: stat.mtime }
+      rescue SystemCallError
+        next # A gem may have been removed during the scan.
+      end
+    end
+    latest && { name: latest[:name], modified_at: latest[:mtime].iso8601 }
   end
 
-  def select_row(rows, id)
-    matches = rows.select { |r| r[:id] == id }
-    raise "Expected exactly one installation for #{id.inspect}" unless matches.one?
-    matches.first
+  def used_by(reasons)
+    files, flags = reasons.partition { |reason| reason.start_with?("/") }
+    dirs = files.map { |file| File.dirname(file) }.uniq
+    labels = []
+    current = flags.include?("running ruby-prune")
+    labels << "current" if current
+    labels << "global" if dirs.delete(Dir.home)
+    labels << "running" if !current && flags.include?("running process")
+    names = dirs.map { |dir| File.basename(dir) }.tally
+    dirs.each do |dir|
+      name = File.basename(dir)
+      labels << (names[name] == 1 ? name : dir.delete_prefix(Dir.home + "/"))
+    end
+    flags.each do |flag|
+      next if ["running ruby-prune", "running process"].include?(flag)
+      next if flag == "active or configured" && !labels.empty?
+      labels << flag
+    end
+    labels.empty? ? "—" : labels.join(", ")
   end
 
-  def clean(row, roots, options)
-    check(row, options[:days], options[:unknown])
-    puts "#{row[:path]} (#{row[:kib] / 1024} MiB), last seen: #{row[:last_seen] || 'unknown'}"
-    puts "Command: #{row[:command].shelljoin}"
-    return if options[:dry]
-    print "Type #{row[:id]} to remove this installation and its local data: "
-    raise "Cancelled" unless $stdin.gets&.chomp == row[:id]
-    fresh = select_row(scan(roots), row[:id])
-    raise "Installation changed" unless fresh.values_at(:path, :key, :command) == row.values_at(:path, :key, :command)
-    check(fresh, options[:days], options[:unknown])
-    raise "Uninstall failed" unless system(*fresh[:command])
-    raise "Installation still exists" if File.exist?(row[:path])
-    puts "Removed #{row[:id]}"
-  end
-
-  def report(rows, days:, verbose: false)
+  def report(rows, verbose: false)
     width = [12, *rows.map { |row| row[:id].size }].max
-    format = "%-#{width}s  %9s  %s"
-    puts format % ["Installation", "Size", "Status"]
+    layout = "%-#{width}s  %9s  %-11s  %s"
+    puts layout % ["Installation", "Size", "Gem updated", "Used by"]
     rows.each do |row|
-      status = if row[:reasons].any?
-                 "Protected"
-               elsif !row[:last_seen]
-                 "No usage history"
-               elsif recent?(row, days)
-                 "Recently used"
-               else
-                 "Eligible for removal"
-               end
-      puts format % [row[:id], "#{row[:kib] / 1024} MiB", status]
+      gem = row[:last_gem]
+      date = gem ? Time.iso8601(gem[:modified_at]).strftime("%Y-%m-%d") : "—"
+      puts layout % [row[:id], "#{row[:kib] / 1024} MiB", date, used_by(row[:reasons])]
       next unless verbose
 
-      puts "  Last seen: #{row[:last_seen] || 'unknown'}"
+      puts "  #{row[:path]}"
+      puts "  Gem: #{gem[:name]}" if gem
       row[:reasons].each { |reason| puts "  - #{reason}" }
     end
-    puts "#{rows.size} installations"
-    puts "Use --verbose for protection reasons and last seen dates." unless verbose || rows.empty?
+
+    candidates = rows.select { |row| row[:command] && row[:reasons].empty? }
+    return puts("No removal suggestions.") if candidates.empty?
+
+    kib = candidates.sum { |row| row[:kib] }
+    size = kib >= 1024**2 ? format("%.2f GiB", kib.fdiv(1024**2)) : format("%.1f MiB", kib.fdiv(1024))
+    noun = candidates.one? ? "installation" : "installations"
+    puts
+    puts "#{candidates.size} unreferenced #{noun} (#{size})"
+    puts
+    puts "To remove:"
+    candidates.each { |row| puts "  #{row[:command].shelljoin}" }
   end
 
   def run(args)
-    opts = { days: 90 }
+    verbose = json = false
     parser = OptionParser.new do |o|
-      o.banner = "Usage: ruby-prune scan [DIR ...] [--json | --verbose]\n       ruby-prune clean MANAGER:VERSION DIR ... [options]\n       ruby-prune tracking"
-      o.on("--verbose", "Show protection reasons and last seen dates") { opts[:verbose] = true }
-      o.on("--json", "Scan as JSON") { opts[:json] = true }
-      o.on("--dry-run", "Preview removal") { opts[:dry] = true }
-      o.on("--older-than DAYS", /\A[1-9]\d*d?\z/, "Minimum days since last observation (default 90)") { |n| opts[:days] = n.to_i }
-      o.on("--include-unknown", "Allow manual removal without recorded history") { opts[:unknown] = true }
+      o.banner = "Usage: ruby-prune [DIR ...] [--json | --verbose]"
+      o.on("--verbose", "Show full paths and protection reasons") { verbose = true }
+      o.on("--json", "Print the report as JSON") { json = true }
       o.on("-v", "--version") { puts VERSION; return 0 }
       o.on("-h", "--help") { puts o; return 0 }
     end
     parser.parse!(args)
-    command = args.shift || "scan"
-    if command == "tracking"
-      tracking
-      return 0
-    end
-    raise parser.to_s unless %w[scan clean].include?(command)
-    id = args.shift if command == "clean"
-    raise parser.to_s if command == "clean" && (!id || args.empty? || opts[:json])
+    raise parser.to_s if verbose && json
+
     roots = (args.empty? ? [Dir.pwd] : args).map { |p| File.expand_path(p) }
-    puts "Scanning #{roots.join(', ')}" if id
-    rows = scan(roots)
-    if id
-      clean(select_row(rows, id), roots, opts)
-    elsif opts[:json]
-      puts JSON.pretty_generate(rows)
+    puts "Scanning #{roots.join(', ')}" unless json
+    if !json && $stdout.tty? && $stderr.tty? && ENV["TERM"] != "dumb"
+      progress = Progress.new
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      rows, errors = progress.run { scan(roots, progress: progress) }
+      seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      noun = progress.projects == 1 ? "project" : "projects"
+      puts format("Scanned %d %s in %.1fs", progress.projects, noun, seconds)
     else
-      puts "Scanning #{roots.join(', ')}"
-      report(rows, days: opts[:days], verbose: opts[:verbose])
+      rows, errors = scan(roots)
     end
+    errors.each { |msg| warn msg }
+    raise "Incomplete inventory" if rows.empty? && errors.any?
+    json ? puts(JSON.pretty_generate(rows)) : report(rows, verbose: verbose)
     0
+  rescue Interrupt
+    warn "Scan cancelled."
+    130
   rescue StandardError => e
     warn e.message
     1

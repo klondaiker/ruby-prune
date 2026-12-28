@@ -1,3 +1,5 @@
+require "stringio"
+require "fileutils"
 require "minitest/autorun"
 require "tmpdir"
 require_relative "../lib/ruby_prune"
@@ -7,7 +9,6 @@ class PruneTest < Minitest::Test
     @saved = ENV.to_h
     @home = File.realpath(Dir.mktmpdir)
     ENV["HOME"] = @home
-    ENV["XDG_STATE_HOME"] = @home
     ENV.delete("ASDF_DATA_DIR")
     ENV.delete("rvm_path")
     @projects = File.join(@home, "projects")
@@ -21,19 +22,71 @@ class PruneTest < Minitest::Test
   end
 
   def test_compact_and_verbose_reports
-    row = @row.merge(id: "mise:3.2.1", kib: 2048)
-    rows = [row.merge(reasons: ["/project/.ruby-version"]), row,
-            row.merge(last_seen: Time.now.iso8601),
-            row.merge(last_seen: (Time.now - 91 * 86400).iso8601)]
-    compact, = capture_io { RubyPrune.report(rows, days: 90) }
-    assert_equal ["Protected", "No usage history", "Recently used", "Eligible for removal"],
-                 compact.lines.grep(/^mise/).map { |line| line.split("MiB").last.strip }
+    row = @row.merge(id: "mise:3.2.1", kib: 1024**2, command: %w[mise uninstall ruby@3.2.1])
+    rows = [row.merge(reasons: ["/project/.ruby-version"]), row, row]
+    compact, = capture_io { RubyPrune.report(rows) }
+    assert_equal ["project", "—", "—"],
+                 compact.lines.grep(/^mise/).map { |line| line.split.last }
     refute_includes compact, "/project/"
-    refute_includes compact, "unknown"
-    verbose, = capture_io { RubyPrune.report(rows, days: 180, verbose: true) }
+    assert_includes compact, "2 unreferenced installations (2.00 GiB)"
+    assert_equal 2, compact.scan("mise uninstall").size
+    verbose, = capture_io { RubyPrune.report(rows.take(1), verbose: true) }
     assert_includes verbose, "/project/.ruby-version"
-    assert_includes verbose, "Last seen:"
-    refute_includes verbose, "Eligible for removal"
+    refute_includes verbose, "uninstall"
+  end
+
+  def test_last_gem
+    row = @row.merge(id: "rvm:ruby-3.2.1", path: @projects, kib: 1024)
+    assert_nil RubyPrune.last_gem(row)
+    time = Time.local(2025, 6, 12, 14, 30)
+    { "lib/ruby/gems/3.2.0/specifications/old-1.gemspec" => -60,
+      "lib/ruby/gems/3.2.0/specifications/default/default-1.gemspec" => 60,
+      "gems/ruby-3.2.1/specifications/base-1.gemspec" => -30,
+      "gems/ruby-3.2.1@api/specifications/api-2.gemspec" => 0,
+      "gems/ruby-3.2.10/specifications/other-3.gemspec" => 60 }.each do |name, offset|
+      path = File.join(@projects, name)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "raise 'never evaluate gemspecs'")
+      File.utime(time, time + offset, path)
+    end
+    ENV["rvm_path"] = @projects
+    assert_equal "old-1", RubyPrune.last_gem(row.merge(id: "mise:3.2.1"))[:name]
+    row[:last_gem] = RubyPrune.last_gem(row)
+    assert_equal({ name: "api-2", modified_at: time.iso8601 }, row[:last_gem])
+    out, = capture_io { RubyPrune.report([row], verbose: true) }
+    assert_includes out, "Gem updated"
+    assert_includes out, "2025-06-12"
+    refute_includes out, "14:30"
+    assert_includes out, "Gem: api-2"
+  end
+
+  def test_progress_clears_on_interrupt
+    io = StringIO.new
+    progress = RubyPrune::Progress.new(io)
+    assert_raises(Interrupt) { progress.run { raise Interrupt } }
+    assert_includes io.string, "Detecting Ruby installations"
+    assert io.string.end_with?(RubyPrune::Progress::CLEAR)
+  end
+
+  def test_project_progress_counts_distinct_directories
+    File.write("#{@projects}/.ruby-version", "3.2.1")
+    File.write("#{@projects}/Gemfile", "")
+    nested = File.join(@projects, "app")
+    Dir.mkdir(nested)
+    File.write("#{nested}/Gemfile", "")
+    counts = []
+    RubyPrune::Projects.new([]).scan([@projects, nested]) { |count| counts << count }
+    assert_equal [1, 2], counts
+  end
+
+  def test_used_by
+    assert_equal "current, global", RubyPrune.used_by(["active or configured", "running ruby-prune",
+      "running process", "#{Dir.home}/.tool-versions"])
+    assert_equal "global, running", RubyPrune.used_by(["#{Dir.home}/.tool-versions", "running process"])
+    assert_equal "app, worker", RubyPrune.used_by(["active or configured", "/code/app/.ruby-version",
+      "/code/app/Gemfile.lock", "/code/app/gems/worker/.ruby-version"])
+    assert_equal "one/app, two/app", RubyPrune.used_by(["#{Dir.home}/one/app/Gemfile", "#{Dir.home}/two/app/Gemfile"])
+    assert_equal "incomplete scan", RubyPrune.used_by(["incomplete scan"])
   end
 
   def test_project_files
@@ -47,17 +100,6 @@ class PruneTest < Minitest::Test
       assert_includes @row[:reasons], path
       File.delete(path)
     end
-  end
-
-  def test_unknown_recent_old_and_protected
-    assert_raises(RuntimeError) { RubyPrune.check(@row, 90, false) }
-    RubyPrune.check(@row, 90, true)
-    @row[:last_seen] = Time.now.iso8601
-    assert_raises(RuntimeError) { RubyPrune.check(@row, 90, true) }
-    @row[:last_seen] = (Time.now - 100 * 86400).iso8601
-    RubyPrune.check(@row, 90, false)
-    @row[:reasons] << "active"
-    assert_raises(RuntimeError) { RubyPrune.check(@row, 90, true) }
   end
 
   def install(path)
@@ -89,13 +131,7 @@ class PruneTest < Minitest::Test
     assert_equal [true,false,true,false], rows.map { |r| r[:reasons].empty? }
   end
 
-  def test_tracker
-    capture_io { RubyPrune.tracking }
-    assert system(RbConfig.ruby, "-r#{RubyPrune.state}/tracker.rb", "-e", "exit")
-    assert_equal 1, Dir["#{RubyPrune.state}/*.seen"].size
-  end
-
-  def test_interactive_removal_in_isolation
+  def test_read_only_cli
     path = install("#{@home}/rbenv/3.2.1")
     bin = "#{@home}/bin"
     Dir.mkdir(bin)
@@ -113,11 +149,21 @@ class PruneTest < Minitest::Test
     File.write("#{bin}/du", "#!/bin/sh\necho 1000\n")
     File.write("#{bin}/lsof", "#!/bin/sh\necho n/usr/bin/ruby\n")
     Dir["#{bin}/*"].each { |f| File.chmod(0755, f) }
-    args = [RbConfig.ruby, File.expand_path("../exe/ruby-prune", __dir__), "clean", "rbenv:3.2.1", @projects, "--include-unknown"]
-    [ [["--dry-run"], "rbenv:3.2.1", true], [[], "no", false], [[], "rbenv:3.2.1", true] ].each do |flags, answer, expected|
-      out, status = Open3.capture2e(*args, *flags, stdin_data: answer + "\n")
-      assert_equal expected, status.success?, out
-      assert_equal flags.empty? && expected, File.exist?("#{path}.removed")
-    end
+    args = [RbConfig.ruby, File.expand_path("../exe/ruby-prune", __dir__)]
+    out, status = Open3.capture2e(*args, chdir: @projects)
+    assert status.success?, out
+    refute_includes out, "\e["
+    assert_includes out, "1 unreferenced installation"
+    assert_includes out, "rbenv uninstall 3.2.1"
+    assert File.directory?(path)
+
+    File.write("#{@projects}/.ruby-version", "3.2.1")
+    out, status = Open3.capture2e(*args, @projects, bin, "--json")
+    assert status.success?, out
+    row = JSON.parse(out).first
+    assert_includes row.fetch("reasons"), "#{@projects}/.ruby-version"
+    refute row.key?("command")
+    refute row.key?("last_seen")
+    assert File.directory?(path)
   end
 end

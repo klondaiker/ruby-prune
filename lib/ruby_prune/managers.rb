@@ -1,9 +1,16 @@
 module RubyPrune
   class Managers
     def capture(*args)
-      out, err, status = Open3.capture3(*args)
+      # Let Open3 finish joining its pipe readers after a terminal interrupt.
+      reader = Thread.new do
+        Thread.current.report_on_exception = false
+        Open3.capture3(*args)
+      end
+      out, err, status = reader.value
       raise "#{args.join(' ')} failed: #{err.strip}" unless status.success?
       out.strip
+    ensure
+      reader&.join if reader&.alive?
     end
 
     def available?(name)
@@ -34,9 +41,8 @@ module RubyPrune
         !File.symlink?(path) && File.basename(real) == version && File.executable?("#{real}/bin/ruby") &&
         File.realpath("#{real}/bin/ruby").start_with?(real + "/")
       reasons << "running ruby-prune" if File.realpath(RbConfig.ruby).start_with?(real + "/")
-      stat = File.stat(real)
       @rows << { id: "#{manager}:#{version}", version: version.delete_prefix("ruby-"),
-                 path: real, key: "#{stat.dev}-#{stat.ino}", reasons: reasons, command: command }
+                 path: real, reasons: reasons, command: command }
     end
 
     def mise

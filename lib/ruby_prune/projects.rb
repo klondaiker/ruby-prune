@@ -13,12 +13,20 @@ module RubyPrune
         path = File.join(Dir.home, name)
         read(path) if File.file?(path)
       end
+      directories = {}
       roots.each do |root|
         raise "Missing project directory: #{root}" unless File.directory?(root)
         Find.find(File.realpath(root), ignore_error: false) do |path|
           name = File.basename(path)
           Find.prune if SKIP.include?(name)
-          read(path) if FILES.include?(name) && File.file?(path)
+          next unless FILES.include?(name) && File.file?(path)
+
+          read(path)
+          dir = File.dirname(path)
+          next if directories.key?(dir)
+
+          directories[dir] = true
+          yield directories.size if block_given?
         end
       end
     end
